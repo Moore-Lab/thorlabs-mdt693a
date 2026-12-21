@@ -1,0 +1,125 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MDT693A — piezo controller</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 14px;
+           background: #000; }
+  header b { font-size: 15px; }
+  .sub { color: #888; font-size: 12px; }
+  .chip { padding: 2px 8px; border-radius: 10px; border: 1px solid #333; font-size: 12px; }
+  .chip.ok { border-color: #2f5f2f; color: #9d9; } .chip.bad { border-color: #6a3030; color: #e99; }
+  main { padding: 14px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  section { background: #161616; border: 1px solid #262626; border-radius: 6px; padding: 12px; }
+  .ax { font-size: 15px; font-weight: 600; }
+  .big { font: 600 30px ui-monospace, Consolas, monospace; margin: 6px 0; color: #8cf; }
+  .bar { height: 10px; background: #0b0b0b; border: 1px solid #333; border-radius: 2px; position: relative; }
+  .bar div { position: absolute; top: 0; bottom: 0; left: 0; background: #2c5f7f; }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  input { background: #0e0e0e; color: #eee; border: 1px solid #3a3a3a; border-radius: 3px; padding: 4px 6px;
+          font: inherit; width: 80px; }
+  input.cmd { width: 160px; font-family: ui-monospace, Consolas, monospace; }
+  button { background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px 10px;
+           cursor: pointer; font: inherit; }
+  button:hover { background: #333; }
+  .err { color: #e88; font-size: 12px; min-height: 1.2em; white-space: pre-wrap; }
+  pre { background: #0b0b0b; border: 1px solid #262626; padding: 8px; margin: 8px 0 0; min-height: 2.5em;
+        white-space: pre-wrap; font-size: 12px; color: #bcd; }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <b>MDT693A</b><span class="sub">three-channel piezo controller</span>
+  <span class="chip" id="conn">—</span>
+  <span class="sub" id="info"></span>
+  <span style="flex:1"></span>
+  <button id="b-reconnect">reconnect</button>
+</header>
+<main id="axes"></main>
+<main>
+  <section class="wide">
+    <div class="ax">Command</div>
+    <div class="sub">One raw command, as on the serial port: <code>XR?</code> reads X, <code>XV12.5</code> sets it
+      (a <b>step</b>, not a ramp), <code>%</code> the range switch, <code>I</code> the identity, <code>XL?</code>/<code>XH?</code>
+      the limits. The reply is shown as it came, echo included.</div>
+    <div class="row"><input class="cmd" id="cmd" placeholder="XR?"><button id="b-cmd">send</button></div>
+    <pre id="reply"></pre>
+  </section>
+  <section class="wide sub">
+    Each output = this level (or the front-panel knob) + its rear modulation input × the range switch's gain
+    (7.5 V/V at 75 V), clamped to 0..range. "set" walks the level at 20 V/s in 1 V steps. In the xsphere rig
+    the inputs are driven by DG822 #2 CH1/CH2 (X/Y) and the DG1022Z's CH2 (Z); the Tip-tilt tab works in
+    those terms.
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const AX = ["x", "y", "z"], cards = {};
+let S = null;
+async function api(path, body) {
+  const init = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  try {
+    const r = await fetch("api/" + path, init);
+    let j = {}; try { j = await r.json(); } catch (e) { }
+    return { ok: r.ok, status: r.status, j };
+  } catch (e) { return { ok: false, status: 0, j: { detail: "no reply" } }; }
+}
+const errOf = r => (r.j && r.j.detail) || `error ${r.status}`;
+for (const a of AX) {
+  const el = document.createElement("section");
+  el.innerHTML = `<div class="ax">${a.toUpperCase()}</div><div class="big">—</div><div class="bar"><div></div></div>
+    <div class="row"><input type="text" inputmode="decimal"><span class="sub">V</span><button>set</button></div>
+    <div class="err"></div>`;
+  const c = { big: el.querySelector(".big"), bar: el.querySelector(".bar div"), inp: el.querySelector("input"),
+              err: el.querySelector(".err") };
+  const go = async () => {
+    const v = Number(c.inp.value);
+    if (c.inp.value.trim() === "" || !isFinite(v)) { c.err.textContent = "a number, in volts"; return; }
+    c.err.textContent = "ramping…";
+    const r = await api("set", { axis: a, volts: v });
+    c.err.textContent = r.ok ? "" : errOf(r);
+    poll(true);
+  };
+  el.querySelector("button").onclick = go;
+  c.inp.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  $("axes").appendChild(el);
+  cards[a] = c;
+}
+function paint(s) {
+  S = s;
+  $("conn").textContent = s.connected ? `connected ${s.port}` : "not connected";
+  $("conn").className = "chip " + (s.connected ? "ok" : "bad");
+  $("conn").title = s.error || "";
+  const i = s.info || {};
+  $("info").textContent = s.connected ? `${i.model || ""} · firmware ${i.firmware || "?"} · range switch ${s.range_v} V · input gain ×${s.gain}` : (s.error || "");
+  for (const a of AX) {
+    const c = cards[a], v = (s.volts || {})[a];
+    c.big.textContent = v == null ? "—" : `${v.toFixed(1)} V`;
+    c.bar.style.width = v == null || !s.range_v ? "0" : `${Math.max(0, Math.min(100, v / s.range_v * 100))}%`;
+    const e = (s.read_errors || {})[a];
+    if (e) c.err.textContent = e;
+  }
+}
+let timer = null;
+async function poll(once) {
+  const r = await api("state");
+  if (r.ok) paint(r.j); else { $("conn").textContent = errOf(r); $("conn").className = "chip bad"; }
+  if (!once) timer = setTimeout(poll, 1500);
+}
+$("b-reconnect").onclick = async () => { const r = await api("reconnect", {}); if (r.ok) paint(r.j); };
+const send = async () => {
+  const r = await api("command", { command: $("cmd").value });
+  $("reply").textContent = r.ok ? JSON.stringify(r.j.reply) : errOf(r);
+  poll(true);
+};
+$("b-cmd").onclick = send;
+$("cmd").addEventListener("keydown", e => { if (e.key === "Enter") send(); });
+poll();
+</script>
+</body>
+</html>
